@@ -14,7 +14,7 @@ concurrency:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -34,11 +34,21 @@ jobs:
           with sync_playwright() as p:
               browser = p.chromium.launch(headless=True)
               page = browser.new_page(locale="en-PH", timezone_id="Asia/Manila")
-              page.goto(url, wait_until="domcontentloaded", timeout=45000)
-              row = page.locator("tr").filter(has_text=re.compile(r"\bUSD\s*\(US Dollar\)", re.I)).first
-              row.wait_for(timeout=60000)
-              cells = row.locator("td").all_inner_texts()
-              body = page.locator("body").inner_text()
+              page.route("**/*", lambda route: route.abort() if route.request.resource_type in ("image", "font", "media") else route.continue_())
+              cells, body = None, ""
+              for target in (url + "?wmode=full", url):
+                  try:
+                      page.goto(target, wait_until="commit", timeout=45000)
+                      row = page.locator("tr").filter(has_text=re.compile(r"\bUSD\b", re.I)).first
+                      row.wait_for(state="attached", timeout=60000)
+                      cells = row.locator("td").all_inner_texts()
+                      body = page.locator("body").inner_text()
+                      if len(cells) >= 3:
+                          break
+                  except Exception as exc:
+                      print("BDO attempt failed:", str(exc))
+              if not cells:
+                  raise RuntimeError("BDO did not return the public USD table")
               browser.close()
           if len(cells) < 3 or not re.search(r"\bUSD\b", cells[0]):
               raise RuntimeError("Unexpected BDO USD row: " + repr(cells))
