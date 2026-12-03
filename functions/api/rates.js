@@ -1,5 +1,5 @@
 // MX Currency world FX rates. IQD is exclusively sourced from /api/iqd (IQWealth).
-// USD/PHP follows the BDO bank's USD SELL quote from MX Fuel's forex feed.
+// USD/PHP follows the newest verified BDO USD SELL publication, directly scraped or relayed.
 // The BDO USD BUY quote must never be used as the calculator conversion rate.
 const BOOK='https://raw.githubusercontent.com/mazenmix/MX-Currency-/main/data/rates.json';
 const FALLBACK='https://open.er-api.com/v6/latest/USD';
@@ -21,7 +21,27 @@ async function get(url,accept,timeout=6000,cacheSeconds=120){
 async function json(url){return (await get(url,'application/json')).json()}
 
 // MX Fuel already normalizes the BDO bank's USD [buy, sell] board.
+const BDO_DIRECT_BOOK='https://raw.githubusercontent.com/mazenmix/currency/main/data/bdo-usd.json';
+async function directBdoQuote(){
+  try{
+    const response=await get(BDO_DIRECT_BOOK,'application/json',5000,30);
+    const q=await response.json();
+    const buy=Number(q.bankBuy),sell=Number(q.rate),published=Date.parse(q.publishedAt),fetched=Date.parse(q.fetchedAt);
+    if(q.sourceUrl!=='https://www.bdo.com.ph/forex'||q.source!=='BDO USD SELL'||
+      !Number.isFinite(buy)||!Number.isFinite(sell)||buy<35||sell>100||sell<buy||sell-buy>5||
+      !Number.isFinite(published)||!Number.isFinite(fetched)||published>fetched+300000)return null;
+    return {rate:sell,bankBuy:buy,source:q.source,sourceUrl:q.sourceUrl,
+      publishedAt:q.publishedAt,checkedAt:q.fetchedAt,fetchedAt:q.fetchedAt,
+      stale:Date.now()-published>24*3600000};
+  }catch(_){return null}
+}
 async function bdoUsdSellQuote(){
+  const [direct,relay]=await Promise.all([directBdoQuote(),relayBdoQuote()]);
+  if(!direct)return relay;
+  if(!relay)return direct;
+  return Date.parse(relay.publishedAt)>Date.parse(direct.publishedAt)?relay:direct;
+}
+async function relayBdoQuote(){
   try{
     const response=await get(MX_FUEL_FOREX,'application/json',11000,30);
     if(!String(response.headers.get('content-type')||'').toLowerCase().includes('json'))return null;
@@ -41,7 +61,7 @@ async function bdoUsdSellQuote(){
       publishedAt:normalizeBdoTime(provider.updated),
       checkedAt:data.checked_at||null,
       fetchedAt:provider.fetched_at||null,
-      stale:status!=='live'||isOldBdoPublication(provider.updated)
+      stale:status!=='live'||isOldBdoPublication(provider.updated)||!provider.fetched_at||Date.now()-Date.parse(provider.fetched_at)>60*60000
     };
   }catch(_){return null}
 }
@@ -55,7 +75,7 @@ function normalizeBdoTime(value){
 }
 function isOldBdoPublication(value){
   const published=normalizeBdoTime(value);
-  return !!published && Date.now()-Date.parse(published)>36*3600*1000;
+  return !!published && Date.now()-Date.parse(published)>24*3600*1000;
 }
 
 // Regional edge cache stores only verified BDO sell quotes. Revalidate
