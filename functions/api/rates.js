@@ -26,20 +26,22 @@ async function directBdoQuote(){
   try{
     const response=await get(BDO_DIRECT_BOOK,'application/json',5000,30);
     const q=await response.json();
-    const buy=Number(q.bankBuy),sell=Number(q.rate),published=Date.parse(q.publishedAt),fetched=Date.parse(q.fetchedAt);
+    const snapshot=q.evidence==='user-supplied official BDO forex screenshot'&&!q.publishedAt;
+    const buy=Number(q.bankBuy),sell=Number(q.rate),published=Date.parse(snapshot?q.observedAt:q.publishedAt),fetched=Date.parse(snapshot?q.observedAt:q.fetchedAt);
     if(q.sourceUrl!=='https://www.bdo.com.ph/forex'||q.source!=='BDO USD SELL'||
       !Number.isFinite(buy)||!Number.isFinite(sell)||buy<35||sell>100||sell<buy||sell-buy>5||
       !Number.isFinite(published)||!Number.isFinite(fetched)||published>fetched+300000)return null;
     return {rate:sell,bankBuy:buy,source:q.source,sourceUrl:q.sourceUrl,
-      publishedAt:q.publishedAt,checkedAt:q.fetchedAt,fetchedAt:q.fetchedAt,
-      stale:Date.now()-published>24*3600000};
+      publishedAt:q.publishedAt||null,checkedAt:snapshot?q.observedAt:q.fetchedAt,fetchedAt:q.fetchedAt,
+      evidence:snapshot?'BDO screenshot snapshot':null,
+      stale:snapshot||Date.now()-published>24*3600000};
   }catch(_){return null}
 }
 async function bdoUsdSellQuote(){
   const [direct,relay]=await Promise.all([directBdoQuote(),relayBdoQuote()]);
   if(!direct)return relay;
   if(!relay)return direct;
-  return Date.parse(relay.publishedAt)>Date.parse(direct.publishedAt)?relay:direct;
+  return Date.parse(relay.publishedAt)>Date.parse(direct.publishedAt||direct.checkedAt)?relay:direct;
 }
 async function relayBdoQuote(){
   try{
@@ -81,7 +83,7 @@ function isOldBdoPublication(value){
 // Regional edge cache stores only verified BDO sell quotes. Revalidate
 // synchronously once the quote is older than one minute; use the last verified
 // BDO quote only if the upstream is unavailable.
-const BDO_CACHE_KEY=new Request('https://mxmoney.pages.dev/__mx_bdo_sell_verified_20261026_v2');
+const BDO_CACHE_KEY=new Request('https://mxmoney.pages.dev/__mx_bdo_sell_verified_20261203_v3');
 async function cachedBdoSell(context){
   let cache=null,previous=null;
   try{
@@ -150,7 +152,7 @@ export async function onRequestGet(context){
         kind:'bank-sell',bank:'BDO',quoteSide:'SELL',
         source:bdo.source,sourceUrl:bdo.sourceUrl,
         publishedAt:bdo.publishedAt,checkedAt:bdo.checkedAt,
-        fetchedAt:bdo.fetchedAt,stale:bdo.stale};
+        fetchedAt:bdo.fetchedAt,evidence:bdo.evidence||null,stale:bdo.stale};
     }else{
       // Never show the global mid-market rate as if it were BDO Sell.
       // The client retains its last verified BDO value (clearly cached) if available.
