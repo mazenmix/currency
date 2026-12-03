@@ -58,8 +58,9 @@ function isOldBdoPublication(value){
   return !!published && Date.now()-Date.parse(published)>36*3600*1000;
 }
 
-// Regional edge cache stores only verified BDO sell quotes. Serve the latest
-// verified quote immediately while a slow MX Fuel scrape revalidates in background.
+// Regional edge cache stores only verified BDO sell quotes. Revalidate
+// synchronously once the quote is older than one minute; use the last verified
+// BDO quote only if the upstream is unavailable.
 const BDO_CACHE_KEY=new Request('https://mxmoney.pages.dev/__mx_bdo_sell_verified_20261026_v2');
 async function cachedBdoSell(context){
   let cache=null,previous=null;
@@ -75,6 +76,8 @@ async function cachedBdoSell(context){
   const refresh=async()=>{
     const quote=await bdoUsdSellQuote();
     if(!quote)return null;
+    if(previous?.publishedAt && quote.publishedAt &&
+      Date.parse(quote.publishedAt)<Date.parse(previous.publishedAt))return null;
     if(cache)try{
       await cache.put(BDO_CACHE_KEY,new Response(JSON.stringify({...quote,cachedAt:Date.now()}),{
         headers:{'Cache-Control':'public, max-age=21600'}
@@ -85,10 +88,11 @@ async function cachedBdoSell(context){
   if(previous){
     const age=Date.now()-previous.cachedAt;
     if(age>60000){
-      const task=refresh().catch(()=>null);
-      if(typeof context?.waitUntil==='function')context.waitUntil(task);
+      const fresh=await refresh().catch(()=>null);
+      if(fresh)return fresh;
+      return {...previous,stale:true};
     }
-    return {...previous,stale:previous.stale===true||age>10*60000};
+    return {...previous,stale:previous.stale===true};
   }
   return refresh();
 }
