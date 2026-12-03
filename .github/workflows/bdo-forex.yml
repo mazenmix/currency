@@ -1,0 +1,82 @@
+name: Refresh BDO forex
+on:
+  push:
+    paths:
+      - '.github/workflows/bdo-forex.yml'
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: bdo-forex
+  cancel-in-progress: false
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Read official BDO USD row
+        run: |
+          python - <<'PY'
+          import json, re, datetime as dt
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright
+          from zoneinfo import ZoneInfo
+          url = "https://www.bdo.com.ph/forex"
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+              page = browser.new_page(locale="en-PH", timezone_id="Asia/Manila")
+              page.goto(url, wait_until="domcontentloaded", timeout=45000)
+              row = page.locator("tr").filter(has_text=re.compile(r"\bUSD\s*\(US Dollar\)", re.I)).first
+              row.wait_for(timeout=60000)
+              cells = row.locator("td").all_inner_texts()
+              body = page.locator("body").inner_text()
+              browser.close()
+          if len(cells) < 3 or not re.search(r"\bUSD\b", cells[0]):
+              raise RuntimeError("Unexpected BDO USD row: " + repr(cells))
+          buy, sell = [float(x.strip().replace(",", "")) for x in cells[1:3]]
+          if not 35 <= buy <= sell <= 100 or sell-buy > 5:
+              raise RuntimeError("Invalid BDO USD quote")
+          m = re.search(r"Updated\s+as\s+of\s*:?\s*([A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4},?\s+\d{1,2}:\d{2}\s*[ap]m)", body, re.I)
+          if not m:
+              raise RuntimeError("BDO publication date not found")
+          raw = re.sub(r"\s+", " ", m.group(1).replace(",", "")).strip()
+          published = None
+          for fmt in ("%b %d %Y %I:%M %p", "%B %d %Y %I:%M %p"):
+              try:
+                  published = dt.datetime.strptime(raw, fmt).replace(tzinfo=ZoneInfo("Asia/Manila")).astimezone(dt.timezone.utc)
+                  break
+              except ValueError:
+                  pass
+          if published is None:
+              raise RuntimeError("Invalid BDO publication date")
+          stamp = published.isoformat().replace("+00:00", "Z")
+          path = Path("data/bdo-usd.json")
+          if path.exists():
+              previous = json.loads(path.read_text())
+              if previous.get("publishedAt", "") > stamp:
+                  raise RuntimeError("BDO returned an older publication")
+              if (previous.get("publishedAt"), previous.get("bankBuy"), previous.get("rate")) == (stamp, buy, sell):
+                  print("BDO unchanged")
+                  raise SystemExit(0)
+          path.parent.mkdir(exist_ok=True)
+          path.write_text(json.dumps({"rate": sell, "bankBuy": buy, "source": "BDO USD SELL", "sourceUrl": url, "publishedAt": stamp, "fetchedAt": dt.datetime.now(dt.timezone.utc).isoformat()}, indent=2) + "\n")
+          print("BDO:", stamp, buy, sell)
+          PY
+      - name: Save changed quote only
+        run: |
+          git add data/bdo-usd.json
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Refresh official BDO USD quote"
+          git pull --rebase origin main
+          git push origin main
