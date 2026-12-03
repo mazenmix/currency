@@ -1,0 +1,9 @@
+{
+  "rate": 64.35,
+  "bankBuy": 63.85,
+  "source": "BDO USD SELL",
+  "sourceUrl": "https://www.bdo.com.ph/forex",
+  "observedAt": "2026-12-03T09:55:00Z",
+  "evidence": "user-supplied official BDO forex screenshot",
+  "fetchedAt": null
+}
