@@ -5,6 +5,7 @@ on:
       - '.github/workflows/bdo-forex.yml'
   schedule:
     - cron: '7,22,37,52 * * * *'
+    - cron: '5 0 * * *' # Daily upstream health check
   workflow_dispatch:
 permissions:
   contents: write
@@ -24,56 +25,110 @@ jobs:
           pip install playwright
           python -m playwright install --with-deps chromium
       - name: Read official BDO USD row
+        env:
+          DAILY_CHECK: ${{ github.event.schedule == '5 0 * * *' }}
         run: |
           python - <<'PY'
-          import json, re, datetime as dt
+          import json, re, datetime as dt, os, urllib.request
           from pathlib import Path
           from playwright.sync_api import sync_playwright
           from zoneinfo import ZoneInfo
           url = "https://www.bdo.com.ph/forex"
-          with sync_playwright() as p:
-              browser = p.chromium.launch(headless=True)
-              page = browser.new_page(locale="en-PH", timezone_id="Asia/Manila")
-              page.route("**/*", lambda route: route.abort() if route.request.resource_type in ("image", "font", "media") else route.continue_())
-              cells, body = None, ""
-              for target in (url + "?wmode=full", url):
+          def parse_time(value):
+              raw = re.sub(r"\s+", " ", str(value).replace(",", "")).strip()
+              for fmt in ("%b %d %Y %I:%M %p", "%B %d %Y %I:%M %p"):
                   try:
-                      page.goto(target, wait_until="commit", timeout=45000)
-                      row = page.locator("tr").filter(has_text=re.compile(r"\bUSD\b", re.I)).first
-                      row.wait_for(state="attached", timeout=60000)
-                      cells = row.locator("td").all_inner_texts()
-                      body = page.locator("body").inner_text()
-                      if len(cells) >= 3:
-                          break
-                  except Exception as exc:
-                      print("BDO attempt failed:", str(exc))
-              if not cells:
-                  raise RuntimeError("BDO did not return the public USD table")
-              browser.close()
-          if len(cells) < 3 or not re.search(r"\bUSD\b", cells[0]):
-              raise RuntimeError("Unexpected BDO USD row: " + repr(cells))
-          buy, sell = [float(x.strip().replace(",", "")) for x in cells[1:3]]
+                      return dt.datetime.strptime(raw, fmt).replace(tzinfo=ZoneInfo("Asia/Manila")).astimezone(dt.timezone.utc)
+                  except ValueError:
+                      pass
+              parsed = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+              if parsed.tzinfo is None:
+                  raise ValueError("Missing BDO timezone")
+              return parsed.astimezone(dt.timezone.utc)
+
+          def relay():
+              req = urllib.request.Request("https://mxfuel.pages.dev/api/forex", headers={"Accept": "application/json"})
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  data = json.load(response)
+              if data.get("ok") is not True:
+                  raise ValueError("BDO relay unavailable")
+              provider = next(p for p in data["providers"] if str(p.get("name", "")).strip().upper() == "BDO")
+              if str(provider.get("status", "")).lower() != "live" or provider.get("source_url", "").rstrip("/") != url:
+                  raise ValueError("BDO relay not live or source not verified")
+              buy, sell = map(float, provider["rates"]["USD"][:2])
+              published = parse_time(provider["updated"])
+              fetched = parse_time(provider["fetched_at"])
+              now = dt.datetime.now(dt.timezone.utc)
+              if not 35 <= buy <= sell <= 100 or sell-buy > 5:
+                  raise ValueError("Invalid BDO relay quote")
+              if fetched < now - dt.timedelta(hours=1) or fetched > now + dt.timedelta(minutes=5) or published > fetched + dt.timedelta(minutes=5):
+                  raise ValueError("Invalid relay timestamps")
+              return buy, sell, published
+
+          def direct():
+              with sync_playwright() as p:
+                  browser = p.chromium.launch(headless=True)
+                  page = browser.new_page(locale="en-PH", timezone_id="Asia/Manila")
+                  page.route("**/*", lambda route: route.abort() if route.request.resource_type in ("image", "font", "media") else route.continue_())
+                  cells, body = None, ""
+                  for target in (url + "?wmode=full", url):
+                      try:
+                          page.goto(target, wait_until="commit", timeout=45000)
+                          row = page.locator("tr").filter(has_text=re.compile(r"\bUSD\b", re.I)).first
+                          row.wait_for(state="attached", timeout=60000)
+                          cells = row.locator("td").all_inner_texts()
+                          body = page.locator("body").inner_text()
+                          if len(cells) >= 3:
+                              break
+                      except Exception as exc:
+                          print("BDO attempt failed:", str(exc))
+                  if not cells:
+                      raise RuntimeError("BDO did not return the public USD table")
+                  browser.close()
+              if len(cells) < 3 or not re.search(r"\bUSD\b", cells[0]):
+                  raise RuntimeError("Unexpected BDO USD row: " + repr(cells))
+              buy, sell = [float(x.strip().replace(",", "")) for x in cells[1:3]]
+              if not 35 <= buy <= sell <= 100 or sell-buy > 5:
+                  raise RuntimeError("Invalid BDO USD quote")
+              m = re.search(r"Updated\s+as\s+of\s*:?\s*([A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4},?\s+\d{1,2}:\d{2}\s*[ap]m)", body, re.I)
+              if not m:
+                  raise RuntimeError("BDO publication date not found")
+              raw = re.sub(r"\s+", " ", m.group(1).replace(",", "")).strip()
+              published = None
+              for fmt in ("%b %d %Y %I:%M %p", "%B %d %Y %I:%M %p"):
+                  try:
+                      published = dt.datetime.strptime(raw, fmt).replace(tzinfo=ZoneInfo("Asia/Manila")).astimezone(dt.timezone.utc)
+                      break
+                  except ValueError:
+                      pass
+              if published is None:
+                  raise RuntimeError("Invalid BDO publication date")
+              return buy, sell, published
+
+          try:
+              buy, sell, published = relay()
+              print("Read verified BDO relay")
+          except Exception as exc:
+              print("BDO relay unavailable:", exc)
+              try:
+                  buy, sell, published = direct()
+              except Exception as direct_exc:
+                  print("::warning::BDO upstream unavailable; previous quote retained: " + str(direct_exc))
+                  if not Path("data/bdo-usd.json").exists() or os.environ.get("DAILY_CHECK") == "true":
+                      raise
+                  raise SystemExit(0)
           if not 35 <= buy <= sell <= 100 or sell-buy > 5:
               raise RuntimeError("Invalid BDO USD quote")
-          m = re.search(r"Updated\s+as\s+of\s*:?\s*([A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4},?\s+\d{1,2}:\d{2}\s*[ap]m)", body, re.I)
-          if not m:
-              raise RuntimeError("BDO publication date not found")
-          raw = re.sub(r"\s+", " ", m.group(1).replace(",", "")).strip()
-          published = None
-          for fmt in ("%b %d %Y %I:%M %p", "%B %d %Y %I:%M %p"):
-              try:
-                  published = dt.datetime.strptime(raw, fmt).replace(tzinfo=ZoneInfo("Asia/Manila")).astimezone(dt.timezone.utc)
-                  break
-              except ValueError:
-                  pass
-          if published is None:
-              raise RuntimeError("Invalid BDO publication date")
+          if published > dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=5):
+              raise RuntimeError("Future BDO publication")
           stamp = published.isoformat().replace("+00:00", "Z")
           path = Path("data/bdo-usd.json")
           if path.exists():
               previous = json.loads(path.read_text())
-              if previous.get("publishedAt", "") > stamp:
-                  raise RuntimeError("BDO returned an older publication")
+              old_stamp = previous.get("publishedAt") or previous.get("observedAt")
+              if old_stamp and parse_time(old_stamp) > published:
+                  print("::warning::BDO returned an older publication; previous quote retained")
+                  raise SystemExit(0)
               if (previous.get("publishedAt"), previous.get("bankBuy"), previous.get("rate")) == (stamp, buy, sell):
                   print("BDO unchanged")
                   raise SystemExit(0)
