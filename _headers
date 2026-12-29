@@ -12,3 +12,6 @@
 
 /manifest.webmanifest
   Cache-Control: no-cache, max-age=0, must-revalidate
+
+/mx.72cb70280cea4d0e.js
+  Cache-Control: no-cache, max-age=0, must-revalidate
